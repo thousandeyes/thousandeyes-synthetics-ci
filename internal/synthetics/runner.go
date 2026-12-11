@@ -10,24 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
-	"strings"
 	"time"
 )
-
-type instantResponse struct {
-	TestID string `json:"testId"`
-	Type   string `json:"type"`
-	Agents []struct {
-		AgentID   string `json:"agentId"`
-		AgentType string `json:"agentType"`
-		AgentName string `json:"agentName"`
-	} `json:"agents"`
-	Links struct {
-		TestResults []link `json:"testResults"`
-	} `json:"_links"`
-}
 
 func Run(ctx context.Context, config Config, options Options) (report Report, err error) {
 	report = Report{Version: 1, StartedAt: time.Now().UTC(), Tests: make([]TestResult, 0, len(config.Tests))}
@@ -51,9 +35,6 @@ func Run(ctx context.Context, config Config, options Options) (report Report, er
 	}
 	if !numericID.MatchString(options.AccountGroupID) {
 		return report, fmt.Errorf("an explicit numeric accountGroupId is required")
-	}
-	if options.BaseURL == "" {
-		options.BaseURL = "https://api.thousandeyes.com"
 	}
 	client, err := newAPIClient(options, pollInterval)
 	if err != nil {
@@ -86,7 +67,8 @@ func Run(ctx context.Context, config Config, options Options) (report Report, er
 		for _, id := range ids {
 			result.Agents = append(result.Agents, AgentResult{AgentID: id, Status: "pending"})
 		}
-		err = runTest(ctx, client, test, ids, report.RunID, index, &result)
+		name := fmt.Sprintf("ci-%s-%d", report.RunID, index+1)
+		err = runTest(ctx, client, test, ids, name, pollInterval, &result)
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -138,23 +120,19 @@ func safeExecutionError(err error) error {
 	return err
 }
 
-func runTest(ctx context.Context, client *apiClient, test TestConfig, ids []string, runID string, index int, result *TestResult) error {
+func runTest(ctx context.Context, client *apiClient, test TestConfig, ids []string, name string, pollInterval time.Duration, result *TestResult) error {
 	payload := make(map[string]json.RawMessage, len(test.Config)+1)
 	for key, value := range test.Config {
 		payload[key] = value
 	}
-	name, _ := json.Marshal(fmt.Sprintf("ci-%s-%d", runID, index+1))
-	payload["testName"] = name
+	payload["testName"], _ = json.Marshal(name)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode instant-test configuration")
 	}
-	var instant instantResponse
-	if err := client.do(ctx, http.MethodPost, client.endpoint("/tests/"+test.Type+"/instant"), body, &instant); err != nil {
+	instant, err := client.CreateInstantTest(ctx, test.Type, body)
+	if err != nil {
 		return err
-	}
-	if !numericID.MatchString(instant.TestID) {
-		return fmt.Errorf("instant-test creation returned an invalid test identity")
 	}
 	result.TestID = instant.TestID
 	if instant.Type != "" && instant.Type != test.Type {
@@ -165,16 +143,12 @@ func runTest(ctx context.Context, client *apiClient, test TestConfig, ids []stri
 	}
 	names := make(map[string]string, len(instant.Agents))
 	for _, agent := range instant.Agents {
-		names[agent.AgentID] = reportText(agent.AgentName, client.token, 160)
+		names[agent.AgentID] = agent.AgentName
 	}
 	client.enrichAgents(result.Agents, names, instant.TestID)
-	endpoint, expectedPath, err := instantResultEndpoint(client, instant, test.Type)
-	if err != nil {
-		return err
-	}
 	for {
-		rows, err := client.resultRows(ctx, endpoint, instant.TestID, expectedPath)
-		if err != nil && !pendingResultError(err) {
+		rows, err := client.FetchResults(ctx, instant)
+		if err != nil && !errors.Is(err, errResultsPending) {
 			return err
 		}
 		if err == nil {
@@ -197,13 +171,13 @@ func runTest(ctx context.Context, client *apiClient, test TestConfig, ids []stri
 				return nil
 			}
 		}
-		if err := waitContext(ctx, client.pollInterval); err != nil {
+		if err := waitContext(ctx, pollInterval); err != nil {
 			return err
 		}
 	}
 }
 
-func validateAssignedAgents(instant instantResponse, ids []string) error {
+func validateAssignedAgents(instant instantTest, ids []string) error {
 	if len(instant.Agents) == 0 {
 		return fmt.Errorf("instant-test creation did not return an expanded agent assignment")
 	}
@@ -229,35 +203,4 @@ func validateAssignedAgents(instant instantResponse, ids []string) error {
 		}
 	}
 	return nil
-}
-
-func instantResultEndpoint(client *apiClient, instant instantResponse, testType string) (string, string, error) {
-	layer := testType
-	if testType == "agent-to-server" {
-		layer = "network"
-	}
-	endpoint := client.endpoint("/test-results/" + instant.TestID + "/" + layer)
-	parsed, _ := url.Parse(endpoint)
-	expectedPath := parsed.Path
-	found := len(instant.Links.TestResults) == 0
-	for _, item := range instant.Links.TestResults {
-		u, err := url.Parse(item.Href)
-		if err != nil {
-			return "", "", fmt.Errorf("invalid instant-test result link")
-		}
-		u = client.base.ResolveReference(u)
-		if !strings.HasPrefix(u.Path, strings.TrimSuffix(expectedPath, layer)) {
-			return "", "", fmt.Errorf("instant-test result link identifies a different test endpoint")
-		}
-		if _, err := client.resultURL(item.Href, u.Path); err != nil {
-			return "", "", err
-		}
-		if u.Path == expectedPath {
-			endpoint, found = item.Href, true
-		}
-	}
-	if !found {
-		return "", "", fmt.Errorf("instant-test creation returned no primary result endpoint")
-	}
-	return endpoint, expectedPath, nil
 }

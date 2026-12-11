@@ -24,7 +24,7 @@ func TestSyntheticsPageLoad(t *testing.T) {
 		loadTime, domTime, numErrors int
 		wantPolls                    int32
 	}{
-		{"waits for both agents and allows errors within budget", `{"maxPageLoadTime":250,"maxDomLoadTime":125,"maxErrors":1}`, "passed", 250, 125, 1, 3},
+		{"waits for both agents and allows errors within budget", `{"maxPageLoadTime":250,"maxDomLoadTime":125,"maxErrors":1}`, "passed", 250, 125, 1, 4},
 		{"fails the page load threshold", `{"maxPageLoadTime":249}`, "failed", 250, 125, 0, 1},
 		{"fails the DOM load threshold", `{"maxDomLoadTime":124}`, "failed", 250, 125, 0, 1},
 		{"fails on a resource error by default", `{}`, "failed", 250, 125, 1, 1},
@@ -69,6 +69,10 @@ func TestSyntheticsPageLoad(t *testing.T) {
 					})
 				case r.Method == http.MethodGet && r.URL.Path == "/v7/test-results/1234/page-load":
 					poll := polls.Add(1)
+					if tc.wantPolls > 1 && poll == 1 {
+						syntheticJSON(t, w, http.StatusNotFound, map[string]string{"detail": "results pending"})
+						return
+					}
 					rows := make([]map[string]any, 0, 2)
 					for _, id := range []string{"6", "7"} {
 						row := map[string]any{
@@ -79,9 +83,9 @@ func TestSyntheticsPageLoad(t *testing.T) {
 						if tc.wantPolls > 1 {
 							// Each poll needs both agents to report the required fields.
 							switch {
-							case poll == 1 && id == "6":
+							case poll == 2 && id == "6":
 								delete(row, "pageLoadTime")
-							case poll == 2 && id == "7":
+							case poll == 3 && id == "7":
 								delete(row, "numErrors")
 							}
 						}

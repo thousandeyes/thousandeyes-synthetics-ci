@@ -23,6 +23,8 @@ import (
 
 const maxAPIResponseBytes = 4 << 20
 
+var errResultsPending = errors.New("instant-test results are pending")
+
 type apiClient struct {
 	base         *url.URL
 	token        string
@@ -31,12 +33,27 @@ type apiClient struct {
 	pollInterval time.Duration
 }
 
+type instantTest struct {
+	resultLayer string
+	resultLinks []link
+	TestID      string `json:"testId"`
+	Type        string `json:"type"`
+	Agents      []struct {
+		AgentID   string `json:"agentId"`
+		AgentType string `json:"agentType"`
+		AgentName string `json:"agentName"`
+	} `json:"agents"`
+}
+
 type statusError struct{ code int }
 
 func (e *statusError) Error() string { return fmt.Sprintf("ThousandEyes API returned HTTP %d", e.code) }
 
 func newAPIClient(options Options, pollInterval time.Duration) (*apiClient, error) {
 	baseURL := strings.TrimRight(options.BaseURL, "/")
+	if options.BaseURL == "" {
+		baseURL = "https://api.thousandeyes.com"
+	}
 	if !strings.HasSuffix(baseURL, "/v7") {
 		baseURL += "/v7"
 	}
@@ -57,43 +74,154 @@ func newAPIClient(options Options, pollInterval time.Duration) (*apiClient, erro
 	return &apiClient{base: base, token: options.Token, aid: options.AccountGroupID, apiCLIPath: options.APICLIPath, pollInterval: pollInterval}, nil
 }
 
-func (c *apiClient) endpoint(path string) string {
-	u := *c.base
-	u.Path = strings.TrimRight(c.base.Path, "/") + path
-	return u.String()
+func (c *apiClient) CreateInstantTest(ctx context.Context, testType string, payload []byte) (instantTest, error) {
+	var layer string
+	switch testType {
+	case "http-server", "page-load":
+		layer = testType
+	case "agent-to-server":
+		layer = "network"
+	default:
+		return instantTest{}, fmt.Errorf("unsupported instant-test type")
+	}
+	args := []string{"tests", testType, "instant", "--body-file", "-", "--expand", "agent"}
+	var response struct {
+		instantTest
+		Links struct {
+			TestResults []link `json:"testResults"`
+		} `json:"_links"`
+	}
+	if err := c.callCLI(ctx, args, payload, &response, false); err != nil {
+		return instantTest{}, err
+	}
+	instant := response.instantTest
+	if !numericID.MatchString(instant.TestID) {
+		return instantTest{}, fmt.Errorf("instant-test creation returned an invalid test identity")
+	}
+	instant.resultLayer, instant.resultLinks = layer, response.Links.TestResults
+	for index := range instant.Agents {
+		agent := &instant.Agents[index]
+		agent.AgentName = reportText(agent.AgentName, c.token, 160)
+	}
+	return instant, nil
 }
 
-func (c *apiClient) resultURL(link, expectedPath string) (string, error) {
+type resultPage struct {
+	Results json.RawMessage `json:"results"`
+	Test    struct {
+		TestID string `json:"testId"`
+	} `json:"test"`
+	Links struct {
+		Next link `json:"next"`
+	} `json:"_links"`
+}
+
+func (c *apiClient) FetchResults(ctx context.Context, instant instantTest) ([]resultRow, error) {
+	resultPath := strings.TrimRight(c.base.Path, "/") + "/test-results/" + instant.TestID + "/"
+	expectedPath := resultPath + instant.resultLayer
+	next, err := c.initialResultLink(instant, resultPath, expectedPath)
+	if err != nil {
+		return nil, err
+	}
+	var rows []resultRow
+	visited := make(map[string]bool)
+	for next != "" {
+		endpoint, err := c.resultURL(next, expectedPath)
+		if err != nil {
+			return nil, err
+		}
+		key := endpoint.String()
+		if visited[key] || len(visited) >= 100 {
+			return nil, fmt.Errorf("invalid or excessive result pagination")
+		}
+		visited[key] = true
+		args := []string{"test-results", instant.resultLayer, "get", "--test-id", instant.TestID}
+		args, err = appendResultFilters(args, endpoint.Query())
+		if err != nil {
+			return nil, err
+		}
+		var page resultPage
+		if err := c.callCLI(ctx, args, nil, &page, true); err != nil {
+			var status *statusError
+			if errors.As(err, &status) && status.code == http.StatusNotFound {
+				return nil, errResultsPending
+			}
+			return nil, err
+		}
+		if page.Test.TestID != "" && page.Test.TestID != instant.TestID {
+			return nil, fmt.Errorf("result response identifies a different test")
+		}
+		if len(page.Results) == 0 {
+			return nil, fmt.Errorf("result response is missing its results array")
+		}
+		var pageRows []resultRow
+		if err := json.Unmarshal(page.Results, &pageRows); err != nil {
+			return nil, fmt.Errorf("invalid synthetic measurements in result response")
+		}
+		rows = append(rows, pageRows...)
+		if len(rows) > 10000 {
+			return nil, fmt.Errorf("excessive synthetic measurement count")
+		}
+		next = page.Links.Next.Href
+	}
+	return rows, nil
+}
+
+func (c *apiClient) initialResultLink(instant instantTest, resultPath, expectedPath string) (string, error) {
+	endpoint := (&url.URL{Path: expectedPath}).String()
+	found := len(instant.resultLinks) == 0
+	for _, item := range instant.resultLinks {
+		u, err := url.Parse(item.Href)
+		if err != nil {
+			return "", fmt.Errorf("invalid instant-test result link")
+		}
+		u = c.base.ResolveReference(u)
+		if !strings.HasPrefix(u.Path, resultPath) {
+			return "", fmt.Errorf("instant-test result link identifies a different test endpoint")
+		}
+		if _, err := c.resultURL(item.Href, u.Path); err != nil {
+			return "", err
+		}
+		if u.Path == expectedPath {
+			endpoint, found = item.Href, true
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("instant-test creation returned no primary result endpoint")
+	}
+	return endpoint, nil
+}
+
+func (c *apiClient) resultURL(link, expectedPath string) (*url.URL, error) {
 	u, err := url.Parse(link)
 	if err != nil {
-		return "", fmt.Errorf("invalid result link")
+		return nil, fmt.Errorf("invalid result link")
 	}
 	reference := *c.base
 	reference.Path = expectedPath
 	u = reference.ResolveReference(u)
 	if u.Scheme != c.base.Scheme || !strings.EqualFold(u.Host, c.base.Host) || u.User != nil || u.Fragment != "" || u.Path != expectedPath || u.RawPath != "" {
-		return "", fmt.Errorf("unsafe result link; result links must use the configured API origin and test endpoint")
+		return nil, fmt.Errorf("unsafe result link; result links must use the configured API origin and test endpoint")
 	}
 	query := u.Query()
 	if c.aid != "" {
 		query.Set("aid", c.aid)
 	}
 	u.RawQuery = query.Encode()
-	return u.String(), nil
+	return u, nil
 }
 
-func (c *apiClient) do(ctx context.Context, method, endpoint string, payload []byte, output any) error {
-	args, err := c.commandArgs(method, endpoint)
-	if err != nil {
-		return err
-	}
+// Read-only requests can be retried after ambiguous failures. Both operations
+// can retry an explicit rate-limit rejection.
+func (c *apiClient) callCLI(ctx context.Context, args []string, payload []byte, output any, readOnly bool) error {
+	args = append(args, "--http-response", "--no-redirects", "--max-response-bytes", strconv.Itoa(maxAPIResponseBytes), "--aid", c.aid)
 	for attempt := 0; ; attempt++ {
 		response, err := c.invoke(ctx, args, payload)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if method == http.MethodGet && attempt < 2 {
+			if readOnly && attempt < 2 {
 				if err := waitContext(ctx, c.retryDelay(nil, attempt)); err != nil {
 					return err
 				}
@@ -101,7 +229,7 @@ func (c *apiClient) do(ctx context.Context, method, endpoint string, payload []b
 			}
 			return err
 		}
-		if response.StatusCode == http.StatusTooManyRequests || (method == http.MethodGet && response.StatusCode >= 500 && response.StatusCode <= 599 && attempt < 2) {
+		if response.StatusCode == http.StatusTooManyRequests || (readOnly && response.StatusCode >= 500 && response.StatusCode <= 599 && attempt < 2) {
 			if err := waitContext(ctx, c.retryDelay(response.Headers, attempt)); err != nil {
 				return err
 			}
@@ -117,37 +245,14 @@ func (c *apiClient) do(ctx context.Context, method, endpoint string, payload []b
 	}
 }
 
-func (c *apiClient) commandArgs(method, endpoint string) ([]string, error) {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != c.base.Scheme || !strings.EqualFold(u.Host, c.base.Host) || u.User != nil || u.Fragment != "" || u.RawPath != "" {
-		return nil, fmt.Errorf("invalid API endpoint")
-	}
-	prefix := strings.TrimRight(c.base.Path, "/") + "/"
-	if !strings.HasPrefix(u.Path, prefix) {
-		return nil, fmt.Errorf("invalid API endpoint")
-	}
-	parts := strings.Split(strings.TrimPrefix(u.Path, prefix), "/")
-	var args []string
-	switch {
-	case method == http.MethodPost && len(parts) == 3 && parts[0] == "tests" && parts[2] == "instant" && (parts[1] == "http-server" || parts[1] == "agent-to-server" || parts[1] == "page-load"):
-		args = []string{"tests", parts[1], "instant", "--body-file", "-", "--expand", "agent"}
-	case method == http.MethodGet && len(parts) == 3 && parts[0] == "test-results" && numericID.MatchString(parts[1]) && (parts[2] == "http-server" || parts[2] == "network" || parts[2] == "page-load"):
-		args = []string{"test-results", parts[2], "get", "--test-id", parts[1]}
-	default:
-		return nil, fmt.Errorf("unsupported API endpoint")
-	}
-	args = append(args, "--http-response", "--no-redirects", "--max-response-bytes", strconv.Itoa(maxAPIResponseBytes), "--aid", c.aid)
-	query, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return nil, fmt.Errorf("invalid result query")
-	}
+func appendResultFilters(args []string, query url.Values) ([]string, error) {
 	delete(query, "aid")
 	for _, field := range []struct{ key, flag string }{{"cursor", "cursor"}, {"direction", "direction"}, {"endDate", "end-date"}, {"expand", "expand"}, {"startDate", "start-date"}, {"window", "window"}} {
 		values, ok := query[field.key]
 		if !ok {
 			continue
 		}
-		if method != http.MethodGet || len(values) != 1 {
+		if len(values) != 1 {
 			return nil, fmt.Errorf("invalid result query")
 		}
 		args = append(args, "--"+field.flag, values[0])
@@ -304,9 +409,4 @@ func waitContext(ctx context.Context, delay time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-func pendingResultError(err error) bool {
-	var status *statusError
-	return errors.As(err, &status) && status.code == http.StatusNotFound
 }
