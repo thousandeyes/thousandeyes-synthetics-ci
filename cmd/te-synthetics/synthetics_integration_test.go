@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/thousandeyes/thousandeyes-synthetics-ci/internal/synthetics"
 )
 
 func writeSyntheticConfig(t *testing.T, payload string) string {
@@ -230,9 +232,12 @@ func TestSyntheticsAPIErrorBodiesAreNotExposed(t *testing.T) {
 }
 
 func TestSyntheticsDoesNotSendBearerToExternalLinks(t *testing.T) {
-	for _, linkKind := range []string{"results", "pagination"} {
-		t.Run(linkKind, func(t *testing.T) {
-			var externalCalls atomic.Int32
+	for _, test := range []struct {
+		linkKind  string
+		wantReads int32
+	}{{"results", 0}, {"pagination", 1}} {
+		t.Run(test.linkKind, func(t *testing.T) {
+			var externalCalls, resultReads atomic.Int32
 			external := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				externalCalls.Add(1)
 				w.WriteHeader(http.StatusOK)
@@ -242,18 +247,33 @@ func TestSyntheticsDoesNotSendBearerToExternalLinks(t *testing.T) {
 			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					href := server.URL + "/v7/test-results/104/http-server"
-					if linkKind == "results" {
+					if test.linkKind == "results" {
 						href = external.URL + "/v7/test-results/104/http-server"
 					}
-					syntheticJSON(t, w, http.StatusCreated, map[string]any{"testId": "104", "agents": []any{map[string]any{"agentId": "6", "agentType": "cloud"}}, "_links": map[string]any{"testResults": []any{map[string]any{"href": href}}}})
+					syntheticJSON(t, w, http.StatusCreated, map[string]any{"testId": "104", "agents": []any{map[string]any{"agentId": "6", "agentType": "cloud", "agentName": "Fixture agent"}}, "_links": map[string]any{"testResults": []any{map[string]any{"href": href}}}})
 					return
 				}
-				syntheticJSON(t, w, http.StatusOK, map[string]any{"results": []any{}, "_links": map[string]any{"next": map[string]any{"href": external.URL + "/steal-token"}}})
+				resultReads.Add(1)
+				syntheticJSON(t, w, http.StatusOK, map[string]any{"results": []any{}, "_links": map[string]any{"next": map[string]any{"href": external.URL + "/v7/test-results/104/http-server?cursor=next"}}})
 			}))
 			defer server.Close()
-			_, _, err := executeSyntheticSuite(t, server.URL, singleHTTPConfig("blocking"))
-			if err == nil {
-				t.Fatal("external API link was accepted")
+			stdout, _, err := executeSyntheticSuite(t, server.URL, singleHTTPConfig("blocking"), "--json")
+			if err == nil || !strings.Contains(err.Error(), "unsafe result link") {
+				t.Fatalf("expected the external API link to be rejected, got %v", err)
+			}
+			var report synthetics.Report
+			if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+				t.Fatalf("decode JSON report: %v", err)
+			}
+			if len(report.Tests) != 1 || report.Tests[0].Status != "error" || report.Tests[0].TestID != "104" {
+				t.Fatalf("report lost the failed test or its identity: %s", stdout)
+			}
+			agents := report.Tests[0].Agents
+			if len(agents) != 1 || agents[0].AgentID != "6" || agents[0].AgentName != "Fixture agent" {
+				t.Fatalf("report lost the assigned agent: %+v", agents)
+			}
+			if reads := resultReads.Load(); reads != test.wantReads {
+				t.Errorf("polled the API %d times, want %d", reads, test.wantReads)
 			}
 			if externalCalls.Load() != 0 {
 				t.Fatalf("sent %d requests to an external API origin", externalCalls.Load())

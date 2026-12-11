@@ -34,11 +34,13 @@ type apiClient struct {
 }
 
 type instantTest struct {
-	resultLayer string
-	resultLinks []link
-	TestID      string `json:"testId"`
-	Type        string `json:"type"`
-	Agents      []struct {
+	resultLayer        string
+	firstResultURL     *url.URL
+	firstResultFilters []string
+	resultLinkErr      error
+	TestID             string `json:"testId"`
+	Type               string `json:"type"`
+	Agents             []struct {
 		AgentID   string `json:"agentId"`
 		AgentType string `json:"agentType"`
 		AgentName string `json:"agentName"`
@@ -98,7 +100,13 @@ func (c *apiClient) CreateInstantTest(ctx context.Context, testType string, payl
 	if !numericID.MatchString(instant.TestID) {
 		return instantTest{}, fmt.Errorf("instant-test creation returned an invalid test identity")
 	}
-	instant.resultLayer, instant.resultLinks = layer, response.Links.TestResults
+	instant.resultLayer = layer
+	// Surface a bad result link during fetching so the runner can record the
+	// test and agent metadata from the successful creation first.
+	instant.firstResultURL, instant.resultLinkErr = c.initialResultLink(instant.TestID, layer, response.Links.TestResults)
+	if instant.resultLinkErr == nil {
+		instant.firstResultFilters, instant.resultLinkErr = resultFilters(instant.firstResultURL.Query())
+	}
 	for index := range instant.Agents {
 		agent := &instant.Agents[index]
 		agent.AgentName = reportText(agent.AgentName, c.token, 160)
@@ -117,29 +125,20 @@ type resultPage struct {
 }
 
 func (c *apiClient) FetchResults(ctx context.Context, instant instantTest) ([]resultRow, error) {
-	resultPath := strings.TrimRight(c.base.Path, "/") + "/test-results/" + instant.TestID + "/"
-	expectedPath := resultPath + instant.resultLayer
-	next, err := c.initialResultLink(instant, resultPath, expectedPath)
-	if err != nil {
-		return nil, err
+	if instant.resultLinkErr != nil {
+		return nil, instant.resultLinkErr
 	}
+	endpoint, filters := instant.firstResultURL, instant.firstResultFilters
 	var rows []resultRow
 	visited := make(map[string]bool)
-	for next != "" {
-		endpoint, err := c.resultURL(next, expectedPath)
-		if err != nil {
-			return nil, err
-		}
+	for {
 		key := endpoint.String()
 		if visited[key] || len(visited) >= 100 {
 			return nil, fmt.Errorf("invalid or excessive result pagination")
 		}
 		visited[key] = true
 		args := []string{"test-results", instant.resultLayer, "get", "--test-id", instant.TestID}
-		args, err = appendResultFilters(args, endpoint.Query())
-		if err != nil {
-			return nil, err
-		}
+		args = append(args, filters...)
 		var page resultPage
 		if err := c.callCLI(ctx, args, nil, &page, true); err != nil {
 			var status *statusError
@@ -162,32 +161,47 @@ func (c *apiClient) FetchResults(ctx context.Context, instant instantTest) ([]re
 		if len(rows) > 10000 {
 			return nil, fmt.Errorf("excessive synthetic measurement count")
 		}
-		next = page.Links.Next.Href
+		if page.Links.Next.Href == "" {
+			return rows, nil
+		}
+		var err error
+		endpoint, err = c.resultURL(page.Links.Next.Href, instant.firstResultURL.Path)
+		if err != nil {
+			return nil, err
+		}
+		filters, err = resultFilters(endpoint.Query())
+		if err != nil {
+			return nil, err
+		}
 	}
-	return rows, nil
 }
 
-func (c *apiClient) initialResultLink(instant instantTest, resultPath, expectedPath string) (string, error) {
-	endpoint := (&url.URL{Path: expectedPath}).String()
-	found := len(instant.resultLinks) == 0
-	for _, item := range instant.resultLinks {
+func (c *apiClient) initialResultLink(testID, layer string, links []link) (*url.URL, error) {
+	resultPath := strings.TrimRight(c.base.Path, "/") + "/test-results/" + testID + "/"
+	expectedPath := resultPath + layer
+	if len(links) == 0 {
+		return c.resultURL((&url.URL{Path: expectedPath}).String(), expectedPath)
+	}
+	var endpoint *url.URL
+	for _, item := range links {
 		u, err := url.Parse(item.Href)
 		if err != nil {
-			return "", fmt.Errorf("invalid instant-test result link")
+			return nil, fmt.Errorf("invalid instant-test result link")
 		}
 		u = c.base.ResolveReference(u)
 		if !strings.HasPrefix(u.Path, resultPath) {
-			return "", fmt.Errorf("instant-test result link identifies a different test endpoint")
+			return nil, fmt.Errorf("instant-test result link identifies a different test endpoint")
 		}
-		if _, err := c.resultURL(item.Href, u.Path); err != nil {
-			return "", err
+		resolved, err := c.resultURL(item.Href, u.Path)
+		if err != nil {
+			return nil, err
 		}
-		if u.Path == expectedPath {
-			endpoint, found = item.Href, true
+		if resolved.Path == expectedPath {
+			endpoint = resolved
 		}
 	}
-	if !found {
-		return "", fmt.Errorf("instant-test creation returned no primary result endpoint")
+	if endpoint == nil {
+		return nil, fmt.Errorf("instant-test creation returned no primary result endpoint")
 	}
 	return endpoint, nil
 }
@@ -245,7 +259,8 @@ func (c *apiClient) callCLI(ctx context.Context, args []string, payload []byte, 
 	}
 }
 
-func appendResultFilters(args []string, query url.Values) ([]string, error) {
+func resultFilters(query url.Values) ([]string, error) {
+	var args []string
 	delete(query, "aid")
 	for _, field := range []struct{ key, flag string }{{"cursor", "cursor"}, {"direction", "direction"}, {"endDate", "end-date"}, {"expand", "expand"}, {"startDate", "start-date"}, {"window", "window"}} {
 		values, ok := query[field.key]

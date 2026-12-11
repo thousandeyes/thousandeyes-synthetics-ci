@@ -152,25 +152,55 @@ func TestBackendUsesOnlySupportedCommandsAndProtectedTransportFlags(t *testing.T
 			}
 			t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "test-results "+test.layer+" get --test-id 101 --cursor opaque+/=next"+flags)
 			t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":200,"body":{"test":{"testId":"101"},"results":[]}}`)
-			if _, err := client.FetchResults(context.Background(), instant); err != nil {
-				t.Fatalf("fetch results: %v", err)
+			for poll := 1; poll <= 2; poll++ {
+				if _, err := client.FetchResults(context.Background(), instant); err != nil {
+					t.Fatalf("fetch results on poll %d: %v", poll, err)
+				}
 			}
 		})
 	}
 }
 
-func TestBackendRejectsUnsafeOrUnsupportedResultLinks(t *testing.T) {
-	client := helperBackendClient(t, "malformed")
-	for _, test := range []struct{ href, wantError string }{
-		{"https://foreign.invalid/v7/test-results/101/network", "unsafe result link"},
-		{"/v7/test-results/102/network", "different test endpoint"},
-		{"/v7/test-results/101/network?futureFilter=ignored", "unsupported result query parameter"},
-		{"/v7/test-results/101/network?cursor=a&cursor=b", "invalid result query"},
+func TestBackendRejectsUnsafeOrUnsupportedPrimaryResultLinks(t *testing.T) {
+	for _, test := range []struct{ name, href, wantError string }{
+		{"foreign origin", "https://foreign.invalid/v7/test-results/101/network", "unsafe result link"},
+		{"different test", "/v7/test-results/102/network", "different test endpoint"},
+		{"missing primary layer", "/v7/test-results/101/http-server", "no primary result endpoint"},
+		{"unsupported filter", "/v7/test-results/101/network?futureFilter=ignored", "unsupported result query parameter"},
+		{"duplicate cursor", "/v7/test-results/101/network?cursor=a&cursor=b", "invalid result query"},
 	} {
-		instant := instantTest{TestID: "101", resultLayer: "network", resultLinks: []link{{Href: test.href}}}
-		if _, err := client.FetchResults(context.Background(), instant); err == nil || !strings.Contains(err.Error(), test.wantError) {
-			t.Errorf("fetch with link %q: got %v, want %q", test.href, err, test.wantError)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			const flags = " --http-response --no-redirects --max-response-bytes 4194304 --aid 123"
+			client := helperBackendClient(t, "command-contract")
+			t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "tests agent-to-server instant --body-file - --expand agent"+flags)
+			t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":201,"body":{"testId":"101","_links":{"testResults":[{"href":"`+test.href+`"}]}}}`)
+			instant, err := client.CreateInstantTest(context.Background(), "agent-to-server", []byte(`{}`))
+			if err != nil || instant.TestID != "101" {
+				t.Fatalf("creation lost test identity: test ID = %q, error = %v", instant.TestID, err)
+			}
+			if instant.resultLinkErr == nil || !strings.Contains(instant.resultLinkErr.Error(), test.wantError) {
+				t.Fatalf("creation cached error %v, want %q", instant.resultLinkErr, test.wantError)
+			}
+			if _, err := client.FetchResults(context.Background(), instant); err != instant.resultLinkErr {
+				t.Errorf("fetch results returned %v, want cached error %v", err, instant.resultLinkErr)
+			}
+		})
+	}
+}
+
+func TestBackendRejectsInvalidPaginationLink(t *testing.T) {
+	const flags = " --http-response --no-redirects --max-response-bytes 4194304 --aid 123"
+	client := helperBackendClient(t, "command-contract")
+	t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "tests agent-to-server instant --body-file - --expand agent"+flags)
+	t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":201,"body":{"testId":"101"}}`)
+	instant, err := client.CreateInstantTest(context.Background(), "agent-to-server", []byte(`{}`))
+	if err != nil {
+		t.Fatalf("create instant test: %v", err)
+	}
+	t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "test-results network get --test-id 101"+flags)
+	t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":200,"body":{"results":[],"_links":{"next":{"href":"/v7/test-results/101/network?cursor=a&cursor=b"}}}}`)
+	if _, err := client.FetchResults(context.Background(), instant); err == nil || !strings.Contains(err.Error(), "invalid result query") {
+		t.Errorf("fetch results with an invalid pagination link: got %v", err)
 	}
 }
 
