@@ -20,6 +20,8 @@ The suite explicitly selects test targets and Cloud or Enterprise Agents. Defini
 
 ## API backend contract
 
+The runner calls `CreateInstantTest` and `FetchResults`. The API adapter selects the CLI commands, validates result links, and follows pagination. The runner decides when to poll again and when the collected measurements satisfy the suite.
+
 The official CLI owns generic OpenAPI routing, authentication, request serialization, HTTP transport, and machine-readable responses. The runner calls it as a subprocess, supplying complete native JSON on stdin using `--body-file -` and requesting an `--http-response` envelope. It disables redirects and caps API response bodies at 4 MiB. The adapter preserves status and retry headers for GET retries and rate-limit handling. An ambiguous creation outcome fails execution to avoid creating duplicate instant tests.
 
 The process adapter bounds captured stdout/stderr and never prints raw child diagnostics. It passes `TE_TOKEN` and `TE_BASE_URL` through the child environment. The expected response envelope is:

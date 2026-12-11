@@ -40,6 +40,11 @@ func runBackendHelper(mode string) {
 				time.Sleep(10 * time.Second)
 			}
 		}
+	case "command-contract":
+		if strings.Join(os.Args[1:], " ") != os.Getenv("TE_SYNTHETICS_HELPER_COMMAND") {
+			os.Exit(1)
+		}
+		fmt.Fprint(os.Stdout, os.Getenv("TE_SYNTHETICS_HELPER_RESPONSE"))
 	case "hang":
 		fmt.Fprint(os.Stderr, "private-backend-detail fake-backend-token")
 		time.Sleep(10 * time.Second)
@@ -131,35 +136,71 @@ func TestRunSanitizesBackendFailureAndPreservesVersionOneReport(t *testing.T) {
 }
 
 func TestBackendUsesOnlySupportedCommandsAndProtectedTransportFlags(t *testing.T) {
-	client, err := newAPIClient(Options{BaseURL: "https://api.example.invalid", Token: "fake", AccountGroupID: "123"}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, item := range []struct{ method, endpoint, expected string }{
-		{http.MethodPost, "/tests/http-server/instant", "tests http-server instant --body-file - --expand agent"},
-		{http.MethodPost, "/tests/page-load/instant", "tests page-load instant --body-file - --expand agent"},
-		{http.MethodPost, "/tests/agent-to-server/instant", "tests agent-to-server instant --body-file - --expand agent"},
-		{http.MethodGet, "/test-results/101/http-server?cursor=opaque%2B%2F%3Dnext", "test-results http-server get --test-id 101"},
-		{http.MethodGet, "/test-results/101/page-load", "test-results page-load get --test-id 101"},
-		{http.MethodGet, "/test-results/102/network", "test-results network get --test-id 102"},
+	const flags = " --http-response --no-redirects --max-response-bytes 4194304 --aid 123"
+	for _, test := range []struct{ testType, layer string }{
+		{"http-server", "http-server"},
+		{"page-load", "page-load"},
+		{"agent-to-server", "network"},
 	} {
-		args, err := client.commandArgs(item.method, client.endpoint(item.endpoint))
-		// endpoint() treats its argument as a path, so add the query separately.
-		if strings.Contains(item.endpoint, "?") {
-			args, err = client.commandArgs(item.method, client.base.String()+item.endpoint)
-		}
-		joined := strings.Join(args, " ")
-		if err != nil || !strings.HasPrefix(joined, item.expected) || !strings.Contains(joined, "--http-response --no-redirects --max-response-bytes 4194304 --aid 123") {
-			t.Fatalf("incorrect backend arguments: %q error=%v", joined, err)
-		}
-		if strings.Contains(item.endpoint, "cursor") && !strings.Contains(joined, "--cursor opaque+/=next") {
-			t.Fatalf("opaque cursor changed: %q", joined)
-		}
+		t.Run(test.testType, func(t *testing.T) {
+			client := helperBackendClient(t, "command-contract")
+			t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "tests "+test.testType+" instant --body-file - --expand agent"+flags)
+			t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":201,"body":{"testId":"101","_links":{"testResults":[{"href":"/v7/test-results/101/`+test.layer+`?cursor=opaque%2B%2F%3Dnext&aid=456"}]}}}`)
+			instant, err := client.CreateInstantTest(context.Background(), test.testType, []byte(`{}`))
+			if err != nil {
+				t.Fatalf("create instant test: %v", err)
+			}
+			t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "test-results "+test.layer+" get --test-id 101 --cursor opaque+/=next"+flags)
+			t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":200,"body":{"test":{"testId":"101"},"results":[]}}`)
+			for poll := 1; poll <= 2; poll++ {
+				if _, err := client.FetchResults(context.Background(), instant); err != nil {
+					t.Fatalf("fetch results on poll %d: %v", poll, err)
+				}
+			}
+		})
 	}
-	for _, endpoint := range []string{"https://foreign.invalid/v7/test-results/1/network", client.base.String() + "/test-results/1/network?futureFilter=ignored", client.base.String() + "/test-results/1/network?cursor=a&cursor=b"} {
-		if _, err := client.commandArgs(http.MethodGet, endpoint); err == nil {
-			t.Fatal("unsafe or unrepresentable API request was accepted")
-		}
+}
+
+func TestBackendRejectsUnsafeOrUnsupportedPrimaryResultLinks(t *testing.T) {
+	for _, test := range []struct{ name, href, wantError string }{
+		{"foreign origin", "https://foreign.invalid/v7/test-results/101/network", "unsafe result link"},
+		{"different test", "/v7/test-results/102/network", "different test endpoint"},
+		{"missing primary layer", "/v7/test-results/101/http-server", "no primary result endpoint"},
+		{"unsupported filter", "/v7/test-results/101/network?futureFilter=ignored", "unsupported result query parameter"},
+		{"duplicate cursor", "/v7/test-results/101/network?cursor=a&cursor=b", "invalid result query"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const flags = " --http-response --no-redirects --max-response-bytes 4194304 --aid 123"
+			client := helperBackendClient(t, "command-contract")
+			t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "tests agent-to-server instant --body-file - --expand agent"+flags)
+			t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":201,"body":{"testId":"101","_links":{"testResults":[{"href":"`+test.href+`"}]}}}`)
+			instant, err := client.CreateInstantTest(context.Background(), "agent-to-server", []byte(`{}`))
+			if err != nil || instant.TestID != "101" {
+				t.Fatalf("creation lost test identity: test ID = %q, error = %v", instant.TestID, err)
+			}
+			if instant.resultLinkErr == nil || !strings.Contains(instant.resultLinkErr.Error(), test.wantError) {
+				t.Fatalf("creation cached error %v, want %q", instant.resultLinkErr, test.wantError)
+			}
+			if _, err := client.FetchResults(context.Background(), instant); err != instant.resultLinkErr {
+				t.Errorf("fetch results returned %v, want cached error %v", err, instant.resultLinkErr)
+			}
+		})
+	}
+}
+
+func TestBackendRejectsInvalidPaginationLink(t *testing.T) {
+	const flags = " --http-response --no-redirects --max-response-bytes 4194304 --aid 123"
+	client := helperBackendClient(t, "command-contract")
+	t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "tests agent-to-server instant --body-file - --expand agent"+flags)
+	t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":201,"body":{"testId":"101"}}`)
+	instant, err := client.CreateInstantTest(context.Background(), "agent-to-server", []byte(`{}`))
+	if err != nil {
+		t.Fatalf("create instant test: %v", err)
+	}
+	t.Setenv("TE_SYNTHETICS_HELPER_COMMAND", "test-results network get --test-id 101"+flags)
+	t.Setenv("TE_SYNTHETICS_HELPER_RESPONSE", `{"statusCode":200,"body":{"results":[],"_links":{"next":{"href":"/v7/test-results/101/network?cursor=a&cursor=b"}}}}`)
+	if _, err := client.FetchResults(context.Background(), instant); err == nil || !strings.Contains(err.Error(), "invalid result query") {
+		t.Errorf("fetch results with an invalid pagination link: got %v", err)
 	}
 }
 

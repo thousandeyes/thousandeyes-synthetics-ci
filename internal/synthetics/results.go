@@ -4,11 +4,9 @@
 package synthetics
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -42,52 +40,6 @@ type resultRow struct {
 	Links        struct {
 		AppLink link `json:"appLink"`
 	} `json:"_links"`
-}
-
-type resultPage struct {
-	Results json.RawMessage `json:"results"`
-	Test    struct {
-		TestID string `json:"testId"`
-	} `json:"test"`
-	Links struct {
-		Next link `json:"next"`
-	} `json:"_links"`
-}
-
-func (c *apiClient) resultRows(ctx context.Context, firstURL, testID, expectedPath string) ([]resultRow, error) {
-	var rows []resultRow
-	next := firstURL
-	visited := make(map[string]bool)
-	for next != "" {
-		endpoint, err := c.resultURL(next, expectedPath)
-		if err != nil {
-			return nil, err
-		}
-		if visited[endpoint] || len(visited) >= 100 {
-			return nil, fmt.Errorf("invalid or excessive result pagination")
-		}
-		visited[endpoint] = true
-		var page resultPage
-		if err := c.do(ctx, http.MethodGet, endpoint, nil, &page); err != nil {
-			return nil, err
-		}
-		if page.Test.TestID != "" && page.Test.TestID != testID {
-			return nil, fmt.Errorf("result response identifies a different test")
-		}
-		if len(page.Results) == 0 {
-			return nil, fmt.Errorf("result response is missing its results array")
-		}
-		var pageRows []resultRow
-		if err := json.Unmarshal(page.Results, &pageRows); err != nil {
-			return nil, fmt.Errorf("invalid synthetic measurements in result response")
-		}
-		rows = append(rows, pageRows...)
-		if len(rows) > 10000 {
-			return nil, fmt.Errorf("excessive synthetic measurement count")
-		}
-		next = page.Links.Next.Href
-	}
-	return rows, nil
 }
 
 func evaluateRows(test TestConfig, ids []string, rows []resultRow) ([]AgentResult, bool, error) {

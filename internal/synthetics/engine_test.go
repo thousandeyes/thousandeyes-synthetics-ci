@@ -144,7 +144,7 @@ func TestResultLinksPreserveAccountContextWithoutFollowingForeignOrigins(t *test
 	path := "/v7/test-results/101/http-server"
 	for _, value := range []string{"?cursor=next", "http-server?cursor=next", "https://api.thousandeyes.com/v7/test-results/101/http-server?cursor=next"} {
 		got, err := client.resultURL(value, path)
-		if err != nil || got != "https://api.thousandeyes.com/v7/test-results/101/http-server?aid=123&cursor=next" {
+		if err != nil || got.String() != "https://api.thousandeyes.com/v7/test-results/101/http-server?aid=123&cursor=next" {
 			t.Fatalf("relative pagination got=%s err=%v", got, err)
 		}
 	}
